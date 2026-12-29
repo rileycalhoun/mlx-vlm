@@ -860,6 +860,86 @@ class TestBatchGenerator:
         assert batch._next_tokens.tolist() == [7, 7]
         assert model.calls == [{}]
 
+    def test_generate_step_greedy_without_logprobs_uses_fused_decode(self):
+        class FastGreedyLanguageModel:
+            def __init__(self, fused_token=3):
+                self.fused_token = fused_token
+                self.forward_calls = 0
+                self.fused_calls = 0
+
+            def __call__(self, input_ids, cache=None, **kwargs):
+                del input_ids, cache, kwargs
+                self.forward_calls += 1
+                return LanguageModelOutput(logits=mx.array([[[0.0, 1.0, 4.0, 2.0]]]))
+
+            def fused_greedy_decode(self, input_ids, cache=None, **kwargs):
+                del cache, kwargs
+                self.fused_calls += 1
+                if self.fused_token is None:
+                    return None
+                return mx.full(
+                    (input_ids.shape[0], input_ids.shape[1]),
+                    self.fused_token,
+                    dtype=mx.int32,
+                )
+
+        def run(language_model, **options):
+            model = SimpleNamespace(
+                config=SimpleNamespace(),
+                language_model=language_model,
+                get_input_embeddings=lambda *args, **kwargs: (
+                    InputEmbeddingsFeatures(inputs_embeds=mx.zeros((1, 1, 4)))
+                ),
+            )
+            return list(
+                ar_module.generate_step(
+                    mx.array([[1]], mx.int32),
+                    model,
+                    None,
+                    None,
+                    prompt_cache=[],
+                    max_tokens=3,
+                    temperature=0.0,
+                    **options,
+                )
+            )
+
+        # Prefill token comes from logits; decode steps use the fused head
+        # and no logprobs vector is produced.
+        language_model = FastGreedyLanguageModel()
+        output = run(language_model, compute_logprobs=False)
+        assert [token for token, _ in output] == [2, 3, 3]
+        assert [logprobs for _, logprobs in output] == [None, None, None]
+        assert language_model.forward_calls == 1
+        assert language_model.fused_calls == 3
+
+        # A fused head that declines falls back to the plain step, still
+        # without logprobs.
+        language_model = FastGreedyLanguageModel(fused_token=None)
+        output = run(language_model, compute_logprobs=False)
+        assert [token for token, _ in output] == [2, 2, 2]
+        assert [logprobs for _, logprobs in output] == [None, None, None]
+        assert language_model.forward_calls == 4
+
+        # Default behavior is unchanged: logprobs are yielded and the
+        # fused head is not touched.
+        language_model = FastGreedyLanguageModel()
+        output = run(language_model)
+        assert [token for token, _ in output] == [2, 2, 2]
+        assert all(logprobs is not None for _, logprobs in output)
+        assert language_model.fused_calls == 0
+
+        # Logits processors rewrite logits, so they disable the fused
+        # step but keep the no-logprobs greedy selection.
+        language_model = FastGreedyLanguageModel()
+        output = run(
+            language_model,
+            compute_logprobs=False,
+            logit_bias={2: -10.0},
+        )
+        assert [token for token, _ in output] == [3, 3, 3]
+        assert language_model.fused_calls == 0
+
     def test_generation_batch_ignores_speculative_argmax_without_fused_decode(self):
         class FallbackArgmaxModel:
             def __init__(self):

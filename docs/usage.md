@@ -44,6 +44,13 @@ defaults to greedy decoding. Explicit sampling options take precedence, so
 while an explicit positive temperature enables sampling. A custom Python
 `sampler` continues to take precedence over these options.
 
+For greedy decoding that does not need per-token log probabilities, pass
+`compute_logprobs=False` to `generate()` / `stream_generate()`. The result's
+`logprobs` is then `None`, the full-vocabulary logprobs vector is skipped,
+and decode steps use the model's fused greedy head when it provides one
+(including quantized tied-embedding heads). It has no effect on sampling or
+speculative decoding.
+
 ## Batch generation
 
 Use `batch_generate` for a standalone Python batch. Pass one image for each

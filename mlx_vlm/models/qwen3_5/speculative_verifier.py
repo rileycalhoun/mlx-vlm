@@ -20,6 +20,7 @@ from ..base import (
     slice_kv_sequence,
 )
 from ..quantized_verifier import pad_token_mask as _pad_token_mask_to_head
+from ..quantized_verifier import supports_optimized_affine_head
 from .gated_delta import gated_delta_update
 
 
@@ -66,7 +67,11 @@ class Qwen3_5BatchInvariantForward:
         return _target_verify_quantized_argmax(linear, x, token_mask=token_mask)
 
     def can_quantized_head(self, linear) -> bool:
-        return _can_target_verify_quantized_head(linear)
+        # A tied QuantizedEmbedding head is only supported through the
+        # optimized affine argmax kernel, not the generic quantized paths.
+        return _can_target_verify_quantized_head(
+            linear
+        ) or supports_optimized_affine_head(linear)
 
     def pad_token_mask(self, token_mask: mx.array, n_size: int) -> mx.array:
         return _pad_token_mask_to_head(token_mask, n_size)

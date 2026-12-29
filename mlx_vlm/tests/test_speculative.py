@@ -2657,6 +2657,23 @@ def test_optimized_affine_rows_match_decode(bits, size, dtype):
         equal(tokens, greedy(expected))
 
 
+def test_optimized_affine_argmax_supports_tied_quantized_embedding():
+    # A tied lm_head is a QuantizedEmbedding with the same packed layout as
+    # a QuantizedLinear; the fused greedy kernel must accept it.
+    mx.random.seed(4242)
+    dense = nn.Embedding(48, 1024)
+    dense.weight = dense.weight.astype(mx.bfloat16)
+    embedding = nn.QuantizedEmbedding.from_embedding(dense, bits=4, group_size=64)
+    assert quantized.supports_optimized_affine_head(embedding)
+    assert not quantized.supports_optimized_affine_head(dense)
+    inputs = mx.random.normal((2, 1, 1024)).astype(mx.bfloat16)
+    tokens = quantized.optimized_affine_argmax(embedding, inputs)
+    metal = mx.metal.is_available() and mx.default_device() == mx.gpu
+    assert (tokens is not None) == metal
+    if metal:
+        equal(tokens, greedy(embedding.as_linear(inputs)))
+
+
 @parametrize("mode,bits,size", [("affine", 4, 64), ("affine", 5, 64), ("mxfp8", 8, 32)])
 @parametrize("sharding", ["all-to-sharded", "sharded-to-all"])
 @parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])

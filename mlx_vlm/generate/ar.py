@@ -233,8 +233,9 @@ def generate_step(
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
     seed: Optional[int] = None,
     verbose: bool = False,
+    compute_logprobs: bool = True,
     **kwargs,
-) -> Generator[Tuple[mx.array, mx.array], None, None]:
+) -> Generator[Tuple[mx.array, Optional[mx.array]], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
 
@@ -289,10 +290,18 @@ def generate_step(
           speculative path.
         draft_block_size (int, optional): Override the drafter's configured
           block size.
+        compute_logprobs (bool): When False and decoding is greedy (no
+          custom sampler, temperature 0, no draft model), skip the
+          full-vocabulary logprobs computation and yield ``None`` instead.
+          Decode steps then use the language model's fused greedy decode
+          when it provides one (e.g. a quantized tied-embedding head),
+          falling back to a plain argmax over logits otherwise. Ignored
+          for sampling and speculative decoding, which need logprobs.
 
     Yields:
-        Generator[Tuple[mx.array, mx.array], None, None]: A generator producing
-          one token and a vector of log probabilities.
+        Generator[Tuple[mx.array, Optional[mx.array]], None, None]: A
+          generator producing one token and a vector of log probabilities
+          (``None`` on the greedy ``compute_logprobs=False`` path).
     """
 
     quantize_cache_fn = functools.partial(
@@ -315,6 +324,12 @@ def generate_step(
     )
     temperature = clamp_temperature(temperature)
     sampler_is_greedy = sampler is None and temperature == 0
+    # Greedy tokens do not need a materialized logprobs vector. The fused
+    # decode step additionally requires no logits processors (they rewrite
+    # logits), no KV quantization step, and no leftover forward kwargs.
+    greedy_fast_path = (
+        sampler_is_greedy and not compute_logprobs and draft_model is None
+    )
     if sampler is None:
         if (
             seed is not None
@@ -419,19 +434,26 @@ def generate_step(
 
             quantize_cache_fn(prompt_cache)
 
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-            y = _sample_with_positions(
-                sampler,
-                logprobs,
-                row_ids=[0] * logprobs.shape[0],
-                positions=list(
-                    range(
-                        target_sample_position,
-                        target_sample_position + logprobs.shape[0],
-                    )
-                ),
-            )
-            target_sample_position += logprobs.shape[0]
+            if greedy_fast_path:
+                # greedy_argmax keeps the normalized-logprobs tie behavior
+                # without materializing or returning the full vector.
+                y = greedy_argmax(logits)
+                target_sample_position += logits.shape[0]
+                logprobs = None
+            else:
+                logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                y = _sample_with_positions(
+                    sampler,
+                    logprobs,
+                    row_ids=[0] * logprobs.shape[0],
+                    positions=list(
+                        range(
+                            target_sample_position,
+                            target_sample_position + logprobs.shape[0],
+                        )
+                    ),
+                )
+                target_sample_position += logprobs.shape[0]
 
             if outputs.cross_attention_states is not None:
                 kwargs = {"cross_attention_states": outputs.cross_attention_states}
@@ -440,7 +462,36 @@ def generate_step(
             else:
                 kwargs = {}
 
+            if logprobs is None:
+                return y, None
             return y, logprobs.squeeze(0) if logprobs.shape[0] == 1 else logprobs
+
+    def _fused_greedy_step(y):
+        """One decode step through the model's fused greedy head, if any.
+
+        Returns the next token array, or None when the fast path does not
+        apply. A model returning None must not have advanced the cache;
+        that is the same contract GenerationBatch relies on.
+        """
+        if (
+            not greedy_fast_path
+            or processors
+            or kwargs
+            or kv_bits is not None
+            or kv_key_bits is not None
+            or kv_value_bits is not None
+        ):
+            return None
+        fused_greedy_decode = getattr(model.language_model, "fused_greedy_decode", None)
+        if not callable(fused_greedy_decode):
+            return None
+        with mx.stream(generation_stream):
+            sampled = fused_greedy_decode(y[None], cache=prompt_cache)
+        if sampled is None:
+            return None
+        if sampled.ndim == 2 and sampled.shape[1] == 1:
+            sampled = sampled[:, 0]
+        return sampled
 
     with mx.stream(generation_stream):
         # APC may supply position metadata computed from the complete prompt
@@ -567,7 +618,10 @@ def generate_step(
             kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
-    mx.async_eval(y, logprobs)
+    if logprobs is None:
+        mx.async_eval(y)
+    else:
+        mx.async_eval(y, logprobs)
 
     # Speculative decoding
     if draft_model is not None:
@@ -595,8 +649,15 @@ def generate_step(
             if processors:
                 with mx.stream(generation_stream):
                     tokens = mx.concat([tokens, y.flatten()])
-            next_y, next_logprobs = _step(y[None])
-            mx.async_eval(next_y, next_logprobs)
+            next_y = _fused_greedy_step(y)
+            if next_y is not None:
+                next_logprobs = None
+            else:
+                next_y, next_logprobs = _step(y[None])
+            if next_logprobs is None:
+                mx.async_eval(next_y)
+            else:
+                mx.async_eval(next_y, next_logprobs)
         if n == 0:
             mx.eval(y)
         if n == max_tokens:

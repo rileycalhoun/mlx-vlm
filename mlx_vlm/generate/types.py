@@ -62,4 +62,5 @@ class GenerateKwargs(TypedDict, total=False):
     apc_tenant: str | None
     seed: int | None
     verbose: bool
+    compute_logprobs: bool
     video: str | list[str] | None
