@@ -5394,6 +5394,34 @@ def test_qwen4_exp_dflash_verify_hook_is_lossless():
     equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
 
 
+def test_qwen3_5_dflash_verify_hook_is_lossless():
+    # Mirror of test_qwen4_exp_dflash_verify_hook_is_lossless: the greedy
+    # DFlash verify must take the hidden-state hook (sampler untouched,
+    # no full-vocab logits), return the captured layers in order, and
+    # roll back to exactly the committed prefix.
+    mx.random.seed(19)
+    lm, _ = language("qwen", hidden_size=64, intermediate_size=128, head_dim=32)
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7, 8]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    sampler = Mock(wraps=greedy)
+    captured, transaction, target_tokens = module(
+        "speculative.dflash"
+    )._dflash_verify_greedy(lm, verify, caches, [0], sampler)
+    sampler.assert_not_called()
+    assert [h.shape for h in captured] == [(1, 4, lm.args.hidden_size)]
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    reference_out = lm(verify, cache=reference, capture_layer_ids=[0])
+    equal(target_tokens, greedy(reference_out.logits))
+    equal(captured[0], reference_out.hidden_states[0], atol=1e-4)
+    lm.rollback_speculative_cache(caches, transaction, 2, block_size=4)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6, 7]]), cache=committed)
+    probe = mx.array([[9]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
+
+
 def test_lfm_ragged_rollback_matches_committed_prefixes():
     mx.random.seed(5)
     model = dflash_target("dspark-lfm2").language_model

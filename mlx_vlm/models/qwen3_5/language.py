@@ -2046,6 +2046,26 @@ class LanguageModel(nn.Module):
         )
         return out.hidden_states[-1], out.shared_kv_states, out.gdn_states
 
+    def speculative_verify_dflash_hidden(
+        self, inputs: mx.array, cache, capture_layer_ids: list[int]
+    ):
+        # DFlash greedy verify hook (see speculative/dflash.py
+        # _dflash_verify_greedy). Without it, verify falls back to full
+        # [B, T, vocab] logits; for the tied quantized head that path is
+        # timewise (one as_linear matvec per position, re-reading the
+        # packed embedding matrix T times). Returning hidden states lets
+        # speculative_argmax_from_hidden run the fused affine argmax
+        # kernel, which streams the head weight once for the whole block.
+        out = self(
+            inputs,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=True,
+            return_hidden=True,
+            skip_logits=True,
+        )
+        return out.hidden_states[:-1], out.hidden_states[-1], out.gdn_states
+
     @property
     def layers(self):
         return self.model.layers
