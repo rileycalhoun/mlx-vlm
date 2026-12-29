@@ -1939,15 +1939,21 @@ class LanguageModel(nn.Module):
             return out
         return self.lm_head(hidden)
 
+    def _greedy_head(self):
+        """The projection greedy decoding argmaxes over (tied or lm_head)."""
+        if self.args.tie_word_embeddings:
+            return self.model.embed_tokens
+        return self.lm_head
+
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> Optional[mx.array]:
-        if not self.args.tie_word_embeddings:
-            out = _EXACT_SPECULATIVE_VERIFIER.quantized_argmax(self.lm_head, hidden)
-            if out is not None:
-                return out
+        out = _EXACT_SPECULATIVE_VERIFIER.quantized_argmax(self._greedy_head(), hidden)
+        if out is not None:
+            return out
         logits = self.speculative_logits_from_hidden(hidden)
         return mx.argmax(logits, axis=-1)
 
     def supports_fused_greedy_logits_processors(self, logits_processors) -> bool:
+        head = self._greedy_head()
         return (
             len(logits_processors) <= 4
             and all(
@@ -1956,9 +1962,8 @@ class LanguageModel(nn.Module):
                 and callable(getattr(processors[0], "prepare_next_token_mask", None))
                 for processors in logits_processors
             )
-            and not self.args.tie_word_embeddings
-            and _EXACT_SPECULATIVE_VERIFIER.can_quantized_head(self.lm_head)
-            and "bias" not in self.lm_head
+            and _EXACT_SPECULATIVE_VERIFIER.can_quantized_head(head)
+            and getattr(head, "bias", None) is None
         )
 
     def fused_greedy_decode(
@@ -1968,10 +1973,10 @@ class LanguageModel(nn.Module):
         logits_processors=None,
         **kwargs,
     ):
+        head = self._greedy_head()
         if (
-            self.args.tie_word_embeddings
-            or not _EXACT_SPECULATIVE_VERIFIER.can_quantized_head(self.lm_head)
-            or "bias" in self.lm_head
+            not _EXACT_SPECULATIVE_VERIFIER.can_quantized_head(head)
+            or getattr(head, "bias", None) is not None
         ):
             return None
 
@@ -1989,7 +1994,7 @@ class LanguageModel(nn.Module):
                 axis=0,
             )
             token_mask = _EXACT_SPECULATIVE_VERIFIER.pad_token_mask(
-                token_mask, self.lm_head.weight.shape[0]
+                token_mask, head.weight.shape[0]
             )
 
         output = self(
@@ -2001,7 +2006,7 @@ class LanguageModel(nn.Module):
         )
         hidden = output.hidden_states[-1]
         sampled = _EXACT_SPECULATIVE_VERIFIER.quantized_argmax(
-            self.lm_head, hidden, token_mask=token_mask
+            head, hidden, token_mask=token_mask
         )
         if sampled is not None:
             return sampled
@@ -2040,6 +2045,26 @@ class LanguageModel(nn.Module):
             skip_logits=True,
         )
         return out.hidden_states[-1], out.shared_kv_states, out.gdn_states
+
+    def speculative_verify_dflash_hidden(
+        self, inputs: mx.array, cache, capture_layer_ids: list[int]
+    ):
+        # DFlash greedy verify hook (see speculative/dflash.py
+        # _dflash_verify_greedy). Without it, verify falls back to full
+        # [B, T, vocab] logits; for the tied quantized head that path is
+        # timewise (one as_linear matvec per position, re-reading the
+        # packed embedding matrix T times). Returning hidden states lets
+        # speculative_argmax_from_hidden run the fused affine argmax
+        # kernel, which streams the head weight once for the whole block.
+        out = self(
+            inputs,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=True,
+            return_hidden=True,
+            skip_logits=True,
+        )
+        return out.hidden_states[:-1], out.hidden_states[-1], out.gdn_states
 
     @property
     def layers(self):

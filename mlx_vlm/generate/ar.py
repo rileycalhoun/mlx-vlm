@@ -56,6 +56,7 @@ from .common import (
     generation_stream,
     maybe_quantize_kv_cache,
     resolve_sampling_defaults,
+    validate_pixel_limits,
     wired_limit,
 )
 from .types import GenerateKwargs, ProcessorLike, Unpack
@@ -232,8 +233,9 @@ def generate_step(
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
     seed: Optional[int] = None,
     verbose: bool = False,
+    compute_logprobs: bool = True,
     **kwargs,
-) -> Generator[Tuple[mx.array, mx.array], None, None]:
+) -> Generator[Tuple[mx.array, Optional[mx.array]], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
 
@@ -288,10 +290,18 @@ def generate_step(
           speculative path.
         draft_block_size (int, optional): Override the drafter's configured
           block size.
+        compute_logprobs (bool): When False and decoding is greedy (no
+          custom sampler, temperature 0, no draft model), skip the
+          full-vocabulary logprobs computation and yield ``None`` instead.
+          Decode steps then use the language model's fused greedy decode
+          when it provides one (e.g. a quantized tied-embedding head),
+          falling back to a plain argmax over logits otherwise. Ignored
+          for sampling and speculative decoding, which need logprobs.
 
     Yields:
-        Generator[Tuple[mx.array, mx.array], None, None]: A generator producing
-          one token and a vector of log probabilities.
+        Generator[Tuple[mx.array, Optional[mx.array]], None, None]: A
+          generator producing one token and a vector of log probabilities
+          (``None`` on the greedy ``compute_logprobs=False`` path).
     """
 
     quantize_cache_fn = functools.partial(
@@ -314,6 +324,12 @@ def generate_step(
     )
     temperature = clamp_temperature(temperature)
     sampler_is_greedy = sampler is None and temperature == 0
+    # Greedy tokens do not need a materialized logprobs vector. The fused
+    # decode step additionally requires no logits processors (they rewrite
+    # logits), no KV quantization step, and no leftover forward kwargs.
+    greedy_fast_path = (
+        sampler_is_greedy and not compute_logprobs and draft_model is None
+    )
     if sampler is None:
         if (
             seed is not None
@@ -418,19 +434,26 @@ def generate_step(
 
             quantize_cache_fn(prompt_cache)
 
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-            y = _sample_with_positions(
-                sampler,
-                logprobs,
-                row_ids=[0] * logprobs.shape[0],
-                positions=list(
-                    range(
-                        target_sample_position,
-                        target_sample_position + logprobs.shape[0],
-                    )
-                ),
-            )
-            target_sample_position += logprobs.shape[0]
+            if greedy_fast_path:
+                # greedy_argmax keeps the normalized-logprobs tie behavior
+                # without materializing or returning the full vector.
+                y = greedy_argmax(logits)
+                target_sample_position += logits.shape[0]
+                logprobs = None
+            else:
+                logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                y = _sample_with_positions(
+                    sampler,
+                    logprobs,
+                    row_ids=[0] * logprobs.shape[0],
+                    positions=list(
+                        range(
+                            target_sample_position,
+                            target_sample_position + logprobs.shape[0],
+                        )
+                    ),
+                )
+                target_sample_position += logprobs.shape[0]
 
             if outputs.cross_attention_states is not None:
                 kwargs = {"cross_attention_states": outputs.cross_attention_states}
@@ -439,7 +462,36 @@ def generate_step(
             else:
                 kwargs = {}
 
+            if logprobs is None:
+                return y, None
             return y, logprobs.squeeze(0) if logprobs.shape[0] == 1 else logprobs
+
+    def _fused_greedy_step(y):
+        """One decode step through the model's fused greedy head, if any.
+
+        Returns the next token array, or None when the fast path does not
+        apply. A model returning None must not have advanced the cache;
+        that is the same contract GenerationBatch relies on.
+        """
+        if (
+            not greedy_fast_path
+            or processors
+            or kwargs
+            or kv_bits is not None
+            or kv_key_bits is not None
+            or kv_value_bits is not None
+        ):
+            return None
+        fused_greedy_decode = getattr(model.language_model, "fused_greedy_decode", None)
+        if not callable(fused_greedy_decode):
+            return None
+        with mx.stream(generation_stream):
+            sampled = fused_greedy_decode(y[None], cache=prompt_cache)
+        if sampled is None:
+            return None
+        if sampled.ndim == 2 and sampled.shape[1] == 1:
+            sampled = sampled[:, 0]
+        return sampled
 
     with mx.stream(generation_stream):
         # APC may supply position metadata computed from the complete prompt
@@ -566,7 +618,10 @@ def generate_step(
             kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
-    mx.async_eval(y, logprobs)
+    if logprobs is None:
+        mx.async_eval(y)
+    else:
+        mx.async_eval(y, logprobs)
 
     # Speculative decoding
     if draft_model is not None:
@@ -594,8 +649,15 @@ def generate_step(
             if processors:
                 with mx.stream(generation_stream):
                     tokens = mx.concat([tokens, y.flatten()])
-            next_y, next_logprobs = _step(y[None])
-            mx.async_eval(next_y, next_logprobs)
+            next_y = _fused_greedy_step(y)
+            if next_y is not None:
+                next_logprobs = None
+            else:
+                next_y, next_logprobs = _step(y[None])
+            if next_logprobs is None:
+                mx.async_eval(next_y)
+            else:
+                mx.async_eval(next_y, next_logprobs)
         if n == 0:
             mx.eval(y)
         if n == max_tokens:
@@ -853,6 +915,38 @@ def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
+# Media masks where multimodal processors such as Gemma3 and Gemma4 use 0 for
+# text. A text-only row batched with image rows lacks these keys, so it gets
+# an all-zeros row. Dropping it would shift every later row. HRM's
+# token_type_ids differ, but HRM sends them on every row.
+_ZERO_FILL_PROMPT_KWARGS = frozenset(
+    {"mm_token_type_ids", "token_type_ids", "visual_pos_masks"}
+)
+
+
+def _align_per_row_prompt_kwargs(
+    key: str, indexed_rows: List[Tuple[int, mx.array]], batch_size: int
+) -> List[mx.array]:
+    """Return one row of ``key`` per batch row, zero-filling missing rows.
+
+    Fills only keys in ``_ZERO_FILL_PROMPT_KWARGS``. Returns other keys'
+    rows unchanged.
+    """
+    rows = [row for _, row in indexed_rows]
+    if len(rows) == batch_size or key not in _ZERO_FILL_PROMPT_KWARGS:
+        return rows
+    shapes = [row.shape for row in rows]
+    if any(shape != shapes[0] for shape in shapes):
+        raise ValueError(
+            f"Cannot zero-fill {key!r} for missing batch rows: present rows "
+            f"have different shapes {shapes}"
+        )
+    aligned: List[Optional[mx.array]] = [None] * batch_size
+    for row_index, row in indexed_rows:
+        aligned[row_index] = row
+    return [row if row is not None else mx.zeros_like(rows[0]) for row in aligned]
+
+
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: List[Optional[dict]],
     input_ids: List[List[int]],
@@ -894,11 +988,13 @@ def _merge_prefill_prompt_kwargs(
                     row_v = _pad_sequence_aligned_prompt_kwarg(
                         k, row_v, max_length, left=True
                     )
-                per_row_keys.setdefault(k, []).append(row_v)
+                per_row_keys.setdefault(k, []).append((i, row_v))
             elif k not in merged_kwargs:
                 merged_kwargs[k] = v
     for k, vs in per_row_keys.items():
-        merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+        merged_kwargs[k] = _concat_prompt_kwarg_rows(
+            k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+        )
 
     return inputs_embeds, merged_kwargs
 
@@ -3206,11 +3302,13 @@ class BatchGenerator:
                             max_suffix_len,
                             left=False,
                         )
-                    per_row_keys.setdefault(k, []).append(row_v)
+                    per_row_keys.setdefault(k, []).append((i, row_v))
                 elif k not in merged_kwargs:
                     merged_kwargs[k] = v
         for k, vs in per_row_keys.items():
-            merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+            merged_kwargs[k] = _concat_prompt_kwarg_rows(
+                k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+            )
 
         apc_mode = getattr(self, "apc_mode", "block")
         # bits + group_size + scheme so warm restore matches live _make_cache
@@ -3790,6 +3888,9 @@ def batch_generate(
        group_by_shape (bool): If ``True``, group same-shaped images for efficient
           batch processing.
        track_image_sizes (bool): If ``True``, track and return original image sizes.
+       min_pixels, max_pixels (int): Optional pixel area bounds per image for
+          this call with native PaddleOCR-VL or Qwen3-VL processors. Both
+          bounds must be positive and min_pixels must not exceed max_pixels.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
 
@@ -3799,6 +3900,21 @@ def batch_generate(
     from PIL import Image
 
     from ..utils import process_image
+
+    min_pixels = kwargs.get("min_pixels")
+    max_pixels = kwargs.get("max_pixels")
+    if min_pixels is not None or max_pixels is not None:
+        validate_pixel_limits(min_pixels, max_pixels)
+        if not images or audios is not None or videos is not None:
+            raise TypeError("min_pixels and max_pixels require an image-only batch")
+        # A **kwargs processor can pass unknown options to its tokenizer.
+        # Only use explicitly declared pairs, including for custom subclasses.
+        expected = vars(type(processor)).get("batch_pixel_limit_processor")
+        if expected is not type(getattr(processor, "image_processor", None)):
+            raise TypeError(
+                f"{type(processor).__name__} does not support min_pixels or "
+                "max_pixels with this image processor in batch_generate"
+            )
 
     processor.detokenizer.reset()
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
@@ -4028,6 +4144,12 @@ def _generate_batch(
     }
     fps = video_sampling_kwargs.setdefault("fps", 1)
 
+    image_limits = {}
+    for key in ("min_pixels", "max_pixels"):
+        value = kwargs.pop(key, None)
+        if images is not None and value is not None:
+            image_limits[key] = value
+
     num_images_list = [
         1 if i < (len(images) if images is not None else 0) else 0
         for i in range(len(prompts))
@@ -4065,6 +4187,7 @@ def _generate_batch(
         resize_shape=resize_shape,
         add_special_tokens=add_special_tokens,
         **video_sampling_kwargs,
+        **image_limits,
         pad_to_uniform_size=False,  # Since images are pre-grouped by shape, they're already uniform size
     )
     input_ids = inputs.get("input_ids", None)

@@ -1721,9 +1721,14 @@ def _target_verify_fused_qmv_streamed_kernel(
 
 
 def supports_optimized_affine_head(linear) -> bool:
-    """Return whether the exact affine verifier kernel supports ``linear``."""
+    """Return whether the exact affine verifier kernel supports ``linear``.
+
+    A ``QuantizedEmbedding`` used as a tied lm_head has the same packed
+    weight/scales/biases layout as a ``QuantizedLinear``, so the kernel
+    applies to it unchanged.
+    """
     if (
-        not isinstance(linear, nn.QuantizedLinear)
+        not isinstance(linear, (nn.QuantizedLinear, nn.QuantizedEmbedding))
         or linear.bits not in AFFINE_BITS
         or linear.mode != "affine"
         or linear.biases is None
@@ -1801,7 +1806,9 @@ def optimized_affine_linear(linear, x: mx.array) -> Optional[mx.array]:
 def optimized_affine_argmax(
     linear, x: mx.array, token_mask: Optional[mx.array] = None
 ) -> Optional[mx.array]:
-    if not _can_optimized_affine_linear(linear, x) or "bias" in linear:
+    if not _can_optimized_affine_linear(linear, x) or (
+        getattr(linear, "bias", None) is not None
+    ):
         return None
 
     B, T, K = x.shape

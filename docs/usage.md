@@ -44,6 +44,13 @@ defaults to greedy decoding. Explicit sampling options take precedence, so
 while an explicit positive temperature enables sampling. A custom Python
 `sampler` continues to take precedence over these options.
 
+For greedy decoding that does not need per-token log probabilities, pass
+`compute_logprobs=False` to `generate()` / `stream_generate()`. The result's
+`logprobs` is then `None`, the full-vocabulary logprobs vector is skipped,
+and decode steps use the model's fused greedy head when it provides one
+(including quantized tied-embedding heads). It has no effect on sampling or
+speculative decoding.
+
 ## Batch generation
 
 Use `batch_generate` for a standalone Python batch. Pass one image for each
@@ -87,6 +94,27 @@ print(response.stats)
 Increase `max_tokens` for longer answers. This batches the inputs to one function
 call; the server's [continuous batching](https://github.com/Blaizzy/mlx-vlm#continuous-batching)
 handles requests arriving over time.
+
+### Per-image pixel limits
+
+For image batches using the native PaddleOCR-VL or Qwen3-VL processors
+(including Qwen3.5), pass `min_pixels` or `max_pixels` to control the pixel
+area of each image during preprocessing. The same limits apply to every image
+in the call. Later calls without overrides use the processor's defaults.
+Use positive values, with `min_pixels <= max_pixels` when specifying both.
+Choose bounds that accommodate the processor's patch size and spatial merging.
+
+For example, use the original images and prompts from the example above
+with Qwen3.5 and limit each image to 262,144 pixels.
+
+```python
+model, processor = load("mlx-community/Qwen3.5-4B-MLX-4bit")
+response = batch_generate(
+    model, processor, images=image_paths, prompts=prompts,
+    max_pixels=262144, max_tokens=1,  # Only measure the input token count.
+)
+print(response.stats.prompt_tokens)
+```
 
 ## Streaming tool calls
 

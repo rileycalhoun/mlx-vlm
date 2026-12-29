@@ -860,6 +860,86 @@ class TestBatchGenerator:
         assert batch._next_tokens.tolist() == [7, 7]
         assert model.calls == [{}]
 
+    def test_generate_step_greedy_without_logprobs_uses_fused_decode(self):
+        class FastGreedyLanguageModel:
+            def __init__(self, fused_token=3):
+                self.fused_token = fused_token
+                self.forward_calls = 0
+                self.fused_calls = 0
+
+            def __call__(self, input_ids, cache=None, **kwargs):
+                del input_ids, cache, kwargs
+                self.forward_calls += 1
+                return LanguageModelOutput(logits=mx.array([[[0.0, 1.0, 4.0, 2.0]]]))
+
+            def fused_greedy_decode(self, input_ids, cache=None, **kwargs):
+                del cache, kwargs
+                self.fused_calls += 1
+                if self.fused_token is None:
+                    return None
+                return mx.full(
+                    (input_ids.shape[0], input_ids.shape[1]),
+                    self.fused_token,
+                    dtype=mx.int32,
+                )
+
+        def run(language_model, **options):
+            model = SimpleNamespace(
+                config=SimpleNamespace(),
+                language_model=language_model,
+                get_input_embeddings=lambda *args, **kwargs: (
+                    InputEmbeddingsFeatures(inputs_embeds=mx.zeros((1, 1, 4)))
+                ),
+            )
+            return list(
+                ar_module.generate_step(
+                    mx.array([[1]], mx.int32),
+                    model,
+                    None,
+                    None,
+                    prompt_cache=[],
+                    max_tokens=3,
+                    temperature=0.0,
+                    **options,
+                )
+            )
+
+        # Prefill token comes from logits; decode steps use the fused head
+        # and no logprobs vector is produced.
+        language_model = FastGreedyLanguageModel()
+        output = run(language_model, compute_logprobs=False)
+        assert [token for token, _ in output] == [2, 3, 3]
+        assert [logprobs for _, logprobs in output] == [None, None, None]
+        assert language_model.forward_calls == 1
+        assert language_model.fused_calls == 3
+
+        # A fused head that declines falls back to the plain step, still
+        # without logprobs.
+        language_model = FastGreedyLanguageModel(fused_token=None)
+        output = run(language_model, compute_logprobs=False)
+        assert [token for token, _ in output] == [2, 2, 2]
+        assert [logprobs for _, logprobs in output] == [None, None, None]
+        assert language_model.forward_calls == 4
+
+        # Default behavior is unchanged: logprobs are yielded and the
+        # fused head is not touched.
+        language_model = FastGreedyLanguageModel()
+        output = run(language_model)
+        assert [token for token, _ in output] == [2, 2, 2]
+        assert all(logprobs is not None for _, logprobs in output)
+        assert language_model.fused_calls == 0
+
+        # Logits processors rewrite logits, so they disable the fused
+        # step but keep the no-logprobs greedy selection.
+        language_model = FastGreedyLanguageModel()
+        output = run(
+            language_model,
+            compute_logprobs=False,
+            logit_bias={2: -10.0},
+        )
+        assert [token for token, _ in output] == [3, 3, 3]
+        assert language_model.fused_calls == 0
+
     def test_generation_batch_ignores_speculative_argmax_without_fused_decode(self):
         class FallbackArgmaxModel:
             def __init__(self):
@@ -1289,6 +1369,51 @@ def test_batch_generate_rejects_unsupported_audio_batch(mock_model, mock_process
             mock_processor,
             prompts=["one", "two"],
             audios=["a", "b"],
+        )
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"max_pixels": 0}, "max_pixels must be positive"),
+        ({"min_pixels": -1}, "min_pixels must be positive"),
+        ({"min_pixels": 4096, "max_pixels": 1024}, "min_pixels must not exceed"),
+    ],
+)
+def test_batch_generate_rejects_invalid_pixel_limits(
+    mock_model, mock_processor, options, message
+):
+    with pytest.raises(ValueError, match=message):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            **options,
+        )
+
+
+@pytest.mark.parametrize("media", [{}, {"audios": ["a"]}, {"videos": ["v"]}])
+def test_batch_generate_pixel_limits_require_images(mock_model, mock_processor, media):
+    with pytest.raises(TypeError, match="image-only batch"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"] if media else None,
+            max_pixels=4096,
+            **media,
+        )
+
+
+def test_batch_generate_rejects_unsupported_pixel_limits(mock_model, mock_processor):
+    with pytest.raises(TypeError, match="does not support min_pixels"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            max_pixels=4096,
         )
 
 
@@ -2230,6 +2355,69 @@ def test_cold_batch_merges_mixed_text_and_mrope_position_ids():
     assert prompt_kwargs["position_ids"][0, 1].tolist() == [7, 7, 7]
 
 
+@pytest.mark.parametrize("text_first", [True, False])
+def test_cold_batch_zero_fills_media_kwargs_for_text_only_rows(text_first):
+    # Regression for #2448: the text row was dropped from media kwargs,
+    # which moved the image row's values to row 0.
+    image_row = {
+        "inputs_embeds": mx.ones((1, 4, 3)) * 2,
+        "mm_token_type_ids": mx.array([[0, 1, 1, 0]], dtype=mx.int32),
+        "token_type_ids": mx.array([[0, 2, 2, 0]], dtype=mx.int32),
+        "visual_pos_masks": mx.array([[0, 1, 1, 0]], dtype=mx.bool_),
+    }
+    text_row = {"inputs_embeds": mx.ones((1, 2, 3))}
+    rows = [text_row, image_row] if text_first else [image_row, text_row]
+    input_ids = [[1, 2], [3, 4, 5, 6]] if text_first else [[3, 4, 5, 6], [1, 2]]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(rows, input_ids)
+
+    text_idx, image_idx = (0, 1) if text_first else (1, 0)
+    assert prompt_kwargs["mm_token_type_ids"].shape == (2, 4)
+    assert prompt_kwargs["mm_token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["mm_token_type_ids"][image_idx].tolist() == [0, 1, 1, 0]
+    assert prompt_kwargs["token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["token_type_ids"][image_idx].tolist() == [0, 2, 2, 0]
+    assert prompt_kwargs["visual_pos_masks"][text_idx].tolist() == [False] * 4
+    assert prompt_kwargs["visual_pos_masks"][image_idx].tolist() == [
+        False,
+        True,
+        True,
+        False,
+    ]
+
+
+def test_cold_batch_zero_fills_longer_text_row_between_image_rows():
+    rows = [
+        {
+            "inputs_embeds": mx.ones((1, 2, 2)),
+            "mm_token_type_ids": mx.array([[1, 1]], dtype=mx.int32),
+        },
+        {"inputs_embeds": mx.ones((1, 4, 2))},
+        {
+            "inputs_embeds": mx.ones((1, 3, 2)),
+            "mm_token_type_ids": mx.array([[0, 2, 2]], dtype=mx.int32),
+        },
+    ]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(
+        rows, [[1, 2], [3, 4, 5, 6], [7, 8, 9]]
+    )
+
+    assert prompt_kwargs["mm_token_type_ids"].tolist() == [
+        [0, 0, 1, 1],
+        [0, 0, 0, 0],
+        [0, 0, 2, 2],
+    ]
+
+
+def test_align_per_row_prompt_kwargs_rejects_mismatched_shapes():
+    a = mx.zeros((1, 3), dtype=mx.int32)
+    b = mx.zeros((1, 4), dtype=mx.int32)
+
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        ar_module._align_per_row_prompt_kwargs("mm_token_type_ids", [(0, a), (2, b)], 3)
+
+
 def test_prompt_processing_batch_slices_native_mrope_position_ids():
     batch = object.__new__(PromptProcessingBatch)
     position_ids = mx.arange(3 * 2 * 5, dtype=mx.int32).reshape(3, 2, 5)
@@ -2313,6 +2501,87 @@ def test_mixed_apc_batch_strips_private_kwargs_before_prefill(budget, chunk_size
     assert "_apc_image_hash" not in captured["prompt_kwargs"]
     assert "_apc_semantic_hash" not in captured["prompt_kwargs"]
     assert captured["prompt_kwargs"]["keep_tensor"].shape == (2, 1)
+
+
+def test_mixed_apc_batch_zero_fills_media_kwargs_for_text_only_rows():
+    # Regression for #2448 in the mixed warm/cold APC prefill.
+    bg = object.__new__(BatchGenerator)
+    bg.apc_manager = object()
+    bg.model = SimpleNamespace(layers=[object()])
+    bg.prefill_step_size = None
+    bg.kv_bits = None
+    bg.kv_group_size = 64
+    bg.kv_quant_scheme = "affine"
+    bg._wire_stack = None
+
+    captured = {}
+
+    def fake_prompt_batch(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    sequences = [
+        (
+            1,
+            list(range(8)),
+            1,
+            {
+                "inputs_embeds": mx.ones((1, 8, 4)),
+                "mm_token_type_ids": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.int32
+                ),
+                "token_type_ids": mx.array([[0, 0, 2, 2, 2, 0, 0, 0]], dtype=mx.int32),
+                "visual_pos_masks": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.bool_
+                ),
+            },
+            [],
+            None,
+        ),
+        (
+            2,
+            list(range(6)),
+            1,
+            {"inputs_embeds": mx.ones((1, 6, 4))},
+            [],
+            None,
+        ),
+    ]
+    picks = [
+        {
+            "matched_blocks": [],
+            "prefix_len": 4,
+            "extra_hash": 7,
+            "full_input_ids": list(range(8)),
+        },
+        None,
+    ]
+
+    with (
+        patch.object(BatchGenerator, "_apc_pick_for", side_effect=picks),
+        patch.object(
+            ar_module._apc, "make_warm_batch_kv_cache_multi", return_value=([], 4)
+        ),
+        patch.object(generate_module, "PromptProcessingBatch", fake_prompt_batch),
+    ):
+        batch = bg._build_mixed_prompt_batch(sequences)
+
+    assert batch is not None
+    prompt_kwargs = captured["prompt_kwargs"]
+    # The warm row keeps positions 4 to 7, right-padded to the cold row's
+    # length. The cold text row is all zeros.
+    assert prompt_kwargs["mm_token_type_ids"].tolist() == [
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["token_type_ids"].tolist() == [
+        [2, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["visual_pos_masks"].tolist() == [
+        [True, False, False, False, False, False],
+        [False] * 6,
+    ]
 
 
 def test_apc_pick_rejects_image_tokens_and_releases_blocks():

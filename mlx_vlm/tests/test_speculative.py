@@ -2657,6 +2657,23 @@ def test_optimized_affine_rows_match_decode(bits, size, dtype):
         equal(tokens, greedy(expected))
 
 
+def test_optimized_affine_argmax_supports_tied_quantized_embedding():
+    # A tied lm_head is a QuantizedEmbedding with the same packed layout as
+    # a QuantizedLinear; the fused greedy kernel must accept it.
+    mx.random.seed(4242)
+    dense = nn.Embedding(48, 1024)
+    dense.weight = dense.weight.astype(mx.bfloat16)
+    embedding = nn.QuantizedEmbedding.from_embedding(dense, bits=4, group_size=64)
+    assert quantized.supports_optimized_affine_head(embedding)
+    assert not quantized.supports_optimized_affine_head(dense)
+    inputs = mx.random.normal((2, 1, 1024)).astype(mx.bfloat16)
+    tokens = quantized.optimized_affine_argmax(embedding, inputs)
+    metal = mx.metal.is_available() and mx.default_device() == mx.gpu
+    assert (tokens is not None) == metal
+    if metal:
+        equal(tokens, greedy(embedding.as_linear(inputs)))
+
+
 @parametrize("mode,bits,size", [("affine", 4, 64), ("affine", 5, 64), ("mxfp8", 8, 32)])
 @parametrize("sharding", ["all-to-sharded", "sharded-to-all"])
 @parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
@@ -5326,6 +5343,83 @@ def test_qwen_quantized_cache_ragged_rollback():
     )
     assert kv._idx == 5 and kv.offset.tolist() == [4, 5]
     assert kv.left_padding.tolist() == [1, 0]
+
+
+def qwen4_exp_language():
+    arch = module("models.qwen4_exp")
+    config = build_config(arch, model_case("qwen4_exp")["config"])
+    return arch.LanguageModel(config.text_config, config)
+
+
+def test_qwen4_exp_speculative_verify_matches_plain_forward():
+    mx.random.seed(13)
+    lm = qwen4_exp_language()
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    out = lm(verify, cache=caches, capture_layer_ids=[0, 1], speculative_verify=True)
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    expected = lm(verify, cache=reference, capture_layer_ids=[0, 1])
+    equal(out.logits, expected.logits, atol=1e-4)
+    equal(out.hidden_states, expected.hidden_states, atol=1e-4)
+    lm.rollback_speculative_cache(caches, out.gdn_states, 1, block_size=3)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6]]), cache=committed)
+    probe = mx.array([[8]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
+
+
+def test_qwen4_exp_dflash_verify_hook_is_lossless():
+    mx.random.seed(17)
+    lm = qwen4_exp_language()
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7, 8]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    sampler = Mock(wraps=greedy)
+    captured, transaction, target_tokens = module(
+        "speculative.dflash"
+    )._dflash_verify_greedy(lm, verify, caches, [0], sampler)
+    sampler.assert_not_called()
+    assert [h.shape for h in captured] == [(1, 4, lm.args.hidden_size)]
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    reference_out = lm(verify, cache=reference, capture_layer_ids=[0])
+    equal(target_tokens, greedy(reference_out.logits))
+    equal(captured[0], reference_out.hidden_states[0], atol=1e-4)
+    lm.rollback_speculative_cache(caches, transaction, 2, block_size=4)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6, 7]]), cache=committed)
+    probe = mx.array([[9]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
+
+
+def test_qwen3_5_dflash_verify_hook_is_lossless():
+    # Mirror of test_qwen4_exp_dflash_verify_hook_is_lossless: the greedy
+    # DFlash verify must take the hidden-state hook (sampler untouched,
+    # no full-vocab logits), return the captured layers in order, and
+    # roll back to exactly the committed prefix.
+    mx.random.seed(19)
+    lm, _ = language("qwen", hidden_size=64, intermediate_size=128, head_dim=32)
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7, 8]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    sampler = Mock(wraps=greedy)
+    captured, transaction, target_tokens = module(
+        "speculative.dflash"
+    )._dflash_verify_greedy(lm, verify, caches, [0], sampler)
+    sampler.assert_not_called()
+    assert [h.shape for h in captured] == [(1, 4, lm.args.hidden_size)]
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    reference_out = lm(verify, cache=reference, capture_layer_ids=[0])
+    equal(target_tokens, greedy(reference_out.logits))
+    equal(captured[0], reference_out.hidden_states[0], atol=1e-4)
+    lm.rollback_speculative_cache(caches, transaction, 2, block_size=4)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6, 7]]), cache=committed)
+    probe = mx.array([[9]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
 
 
 def test_lfm_ragged_rollback_matches_committed_prefixes():

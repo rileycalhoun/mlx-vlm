@@ -189,6 +189,7 @@ class DFlashDraftModel(nn.Module):
         self.lm_head = None
         self.argmax_from_hidden = None
         self._fused_context_kv_weight = None
+        self._fused_context_kv_quant = None
         self.accept_lens: List[int] = []
         self.draft_lens: List[int] = []
 
@@ -343,13 +344,53 @@ class DFlashDraftModel(nn.Module):
                 layer.self_attn.v_proj,
             )
         ]
-        if not all(isinstance(projection, nn.Linear) for projection in projections):
-            return None
-        if self._fused_context_kv_weight is None:
-            self._fused_context_kv_weight = mx.concatenate(
-                [projection.weight for projection in projections], axis=0
+        if all(isinstance(projection, nn.Linear) for projection in projections):
+            if self._fused_context_kv_weight is None:
+                self._fused_context_kv_weight = mx.concatenate(
+                    [projection.weight for projection in projections], axis=0
+                )
+            projected = hidden @ self._fused_context_kv_weight.T
+        elif all(
+            isinstance(projection, nn.QuantizedLinear) for projection in projections
+        ):
+            # Quantized draft (e.g. nn.quantize after load): one fused
+            # quantized_matmul over the concatenated k/v weights instead
+            # of 2 * num_layers small ones. Exact vs per-projection calls
+            # when bits/group_size/mode match (verified on Kane, diff 0).
+            first = projections[0]
+            if not all(
+                projection.bits == first.bits
+                and projection.group_size == first.group_size
+                and projection.mode == first.mode
+                and projection.biases is not None
+                for projection in projections
+            ):
+                return None
+            if self._fused_context_kv_quant is None:
+                self._fused_context_kv_quant = (
+                    mx.concatenate(
+                        [projection.weight for projection in projections], axis=0
+                    ),
+                    mx.concatenate(
+                        [projection.scales for projection in projections], axis=0
+                    ),
+                    mx.concatenate(
+                        [projection.biases for projection in projections], axis=0
+                    ),
+                )
+            weight, scales, biases = self._fused_context_kv_quant
+            projected = mx.quantized_matmul(
+                hidden,
+                weight,
+                scales,
+                biases,
+                transpose=True,
+                group_size=first.group_size,
+                bits=first.bits,
+                mode=first.mode,
             )
-        projected = hidden @ self._fused_context_kv_weight.T
+        else:
+            return None
         chunks = mx.split(projected, len(projections), axis=-1)
         return list(zip(chunks[::2], chunks[1::2]))
 
